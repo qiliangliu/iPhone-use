@@ -17,9 +17,9 @@ import sys
 import tempfile
 import threading
 import time
-from wda_client import WDAClient, WDAError
+from wda_client import ON_DEVICE_STATUS_GUIDANCE, WDAClient, WDAError
 from wda_controller import CALL_BUDGET, DEFAULT_MAX_NODES, PhoneController, TYPING_FREQUENCY
-from wda_setup import SetupManager, state_directory
+from wda_setup import ON_DEVICE_URL, OnDeviceSetup, SetupManager, private_state_directory, state_directory
 from wda_apps import AppCatalog
 from wda_screen import ScreenHub
 import wda_image
@@ -273,21 +273,26 @@ def setting(name,default,low,high):
 
 class Runtime:
     def __init__(self,state_dir=None,base_url=None):
-        root=state_directory(state_dir)
-        self.state_dir=Path(root).expanduser().resolve();self.state_dir.mkdir(mode=0o700,parents=True,exist_ok=True);self.state_dir.chmod(0o700)
+        transport=os.environ.get("IPHONE_USE_TRANSPORT","usb")
+        if transport not in ("usb","on_device"):
+            raise ValueError("IPHONE_USE_TRANSPORT must be usb or on_device.")
+        self.on_device=transport=="on_device"
+        self.state_dir=private_state_directory(state_dir)
+        self.state_dir.mkdir(mode=0o700,parents=True,exist_ok=True);self.state_dir.chmod(0o700)
         # Configuration is private runtime data, never a project file.
         configured_url=None
         config=self.state_dir/"config.json"
-        if config.is_file():
+        if not self.on_device and config.is_file():
             try:configured_url="http://127.0.0.1:"+str(json.loads(config.read_text()).get("local_port",18100))
             except (ValueError,OSError):pass
-        self.base_url=base_url or os.environ.get("WDA_URL") or configured_url or "http://127.0.0.1:18100"
-        self.client=WDAClient(self.base_url)
+        default_url=ON_DEVICE_URL if self.on_device else "http://127.0.0.1:18100"
+        self.base_url=base_url or os.environ.get("WDA_URL") or configured_url or default_url
+        self.client=WDAClient(self.base_url,on_device=self.on_device)
         self.phone=PhoneController(self.client,self.state_dir)
         self.phone.snapshot_restore=self.save_session
-        self.setup_manager=SetupManager(self.state_dir,self.base_url)
-        self.apps=AppCatalog(self.state_dir,self.setup_manager)
-        self.screen=ScreenHub(self.state_dir)
+        self.setup_manager=OnDeviceSetup(self.base_url) if self.on_device else SetupManager(self.state_dir,self.base_url)
+        self.apps=AppCatalog(self.state_dir,self.setup_manager,on_device=self.on_device)
+        self.screen=None if self.on_device else ScreenHub(self.state_dir)
         self.phone.screen=self.screen
         self.phone.settle_seconds=setting("WDA_SETTLE_SECONDS",SETTLE_SECONDS,0,2)
         self.phone.call_budget=setting("WDA_CALL_BUDGET_SECONDS",CALL_BUDGET,5,240)
@@ -318,7 +323,10 @@ class Runtime:
         # sharing this runtime, and share only this plugin's session identity.
         if not isinstance(name,str) or not name.startswith("pua_") or name[4:] not in SCHEMAS:raise WDAError("unknown_tool","Unknown PUA tool.")
         validate(args,SCHEMAS[name[4:]]);validate_semantics(name[4:],args)
-        if name in ("pua_screen","pua_screen_frame","pua_screen_action"):self.identify_device()
+        if self.on_device and name in ("pua_setup","pua_doctor"):return self._call(name,args)
+        if name in ("pua_screen","pua_screen_frame","pua_screen_action"):
+            if self.on_device:raise WDAError("preview_unavailable","Use pua_observe(mode=screenshot) to read the iPhone screen on-device.")
+            self.identify_device()
         # Cached preview polling does not share the PUA action/session lock.
         if name=="pua_screen_frame":return self.screen.frame(**args)
         if name=="pua_screen_action" and args["action"] not in ("tap","drag","viewport"):return self.screen_action(args["action"])
@@ -480,15 +488,22 @@ class Runtime:
         return None
 
     def ready_once(self,screenshot):
-        try:lock_pause=self.screen.locked_pause_id()
-        except Exception:lock_pause=None
+        lock_pause=None
+        if self.screen is not None:
+            try:lock_pause=self.screen.locked_pause_id()
+            except Exception:pass
         status=self.client.request("GET","/status").get("value") or {}
+        if self.on_device and (not isinstance(status,dict) or not isinstance(status.get("ready"),bool)):
+            raise WDAError("invalid_response","WDA /status must return a boolean value.ready. Inspect pua_setup(action=status).")
         if status.get("ready") is not True:raise WDAError("not_ready","PUA is not accepting commands. Run pua_doctor and inspect setup status.")
         if self.client.request("GET","/wda/locked").get("value") is not False:raise WDAError("phone_locked","Unlock the iPhone yourself, keep it awake, and verify READY again.")
         sid=self.client.ensure_session()
         observation=self.phone.observe("both" if screenshot else "tree")
-        if observation.get("total_nodes",0)==0 and self.setup_manager.mirroring_running():raise WDAError("mirroring_conflict","iPhone Mirroring is running and PUA exposes an empty phone tree. Quit Mirroring, unlock if needed, then verify READY again.")
+        if not self.on_device and observation.get("total_nodes",0)==0 and self.setup_manager.mirroring_running():raise WDAError("mirroring_conflict","iPhone Mirroring is running and PUA exposes an empty phone tree. Quit Mirroring, unlock if needed, then verify READY again.")
         result={"ready":True,"state":"ready","proof":{"status_ready":True,"phone_unlocked":True,"session_usable":bool(sid),"foreground_resolved":True,"source_readable":True,"viewport_readable":True,"screenshot_readable":screenshot},"observation":observation}
+        if self.on_device:
+            result["transport"]="on_device"
+            return result
         try:
             self.screen.resume_after_unlock(lock_pause)
             result["preview"]=self.screen.pause_status()
@@ -505,7 +520,7 @@ class Runtime:
         return result
 
     def ready(self,screenshot=True,recover=True):
-        pending=self.setup_manager.pending_recovery() if hasattr(self.setup_manager,"pending_recovery") else None
+        pending=self.setup_manager.pending_recovery() if not self.on_device and hasattr(self.setup_manager,"pending_recovery") else None
         if pending and pending.get("job_id"):
             # The old listener may still answer before the owned worker stops
             # it. Never return that soon-to-be-invalid session as READY.
@@ -515,7 +530,7 @@ class Runtime:
         except WDAError as error:
             original=error
         fault=self.channel_fault(original)
-        if fault=="foreground_unavailable":
+        if fault=="foreground_unavailable" or (self.on_device and original.code=="invalid session id"):
             # The one retry is a fresh session/source read, never a replay of
             # a click, key, submission or an element ID from an older session.
             self.client.close();self.client.session_id=None;self.phone.reset()
@@ -533,6 +548,21 @@ class Runtime:
             guidance.update(retry_after_seconds=2,max_wait_retries=2,next_tool="pua_ready",
                 next_arguments={"screenshot":screenshot,"recover":recover},replay_action=False,
                 next_step="Wait on the host, then retry READY with these arguments; do not poll pua_wait or start/restart the service for a timeout. After at most two delayed attempts, inspect setup(status) diagnostically; repeated timeouts alone do not authorize restart.")
+            raise original
+        if self.on_device:
+            if fault:
+                reason="host_wda_restart_required" if recover else "recovery_disabled"
+                next_step=("Use the phone host's explicit WDA restart capability only if available and permitted. "
+                           "Await the same restart and verify READY again. If the host can only start WDA, report the XCTest failure."
+                           if recover else "Keep the current no-restart restriction and report the XCTest failure.")
+                return {"ready":False,"state":"recovery_required","reason":reason,"transport":"on_device",
+                        "message":"The on-device WDA/XCTest channel needs host recovery.","action_executed":False,
+                        "category":"channel_runtime","session_read_retried":retried,"cause":original.as_dict(),
+                        "recovery":{"next_step":next_step,"replay_action":False}}
+            if original.code in ("pua_unreachable","not_ready"):
+                original.details.update(ready=False,action_executed=False,
+                    recovery={"next_tool":"pua_setup","next_arguments":{"action":"status"},"replay_action":False,
+                              "next_step":ON_DEVICE_STATUS_GUIDANCE})
             raise original
         pending=self.setup_manager.pending_recovery() if hasattr(self.setup_manager,"pending_recovery") else None
         if pending and original.code in ("pua_unreachable","not_ready","invalid session id","pua_foreground_unavailable","stale element reference","unknown error","invalid argument"):
@@ -562,9 +592,11 @@ class Runtime:
         op=name[4:];validate(args,SCHEMAS[op]);validate_semantics(op,args)
         start=time.monotonic();error=None;activity=None
         try:
-            if op not in ("doctor","apps","setup","metrics"):
+            if self.screen is not None and op not in ("doctor","apps","setup","metrics"):
                 try:activity=self.screen.begin(op)
                 except Exception:pass
+            if self.on_device and op in ("doctor","setup"):
+                return self.setup_manager.setup("status") if op=="doctor" else self.setup_manager.setup(**args)
             if op=="doctor":return self.setup_manager.doctor()
             if op=="apps":return self.apps.lookup(**args)
             if op=="setup":
@@ -582,8 +614,9 @@ class Runtime:
                     self.client=WDAClient(self.base_url);self.phone.client=self.client
                 return result
             if op=="ready":
-                try:self.screen.start()
-                except Exception:pass
+                if self.screen is not None:
+                    try:self.screen.start()
+                    except Exception:pass
                 return self.ready(**args)
             if op=="metrics":
                 result=self.metrics()
@@ -595,7 +628,9 @@ class Runtime:
             return getattr(self.phone,op)(**args)
         except WDAError as exc:
             error=exc.code
-            if exc.code=="phone_locked" or (exc.code=="not_editable" and exc.details.get("secure_field")):
+            if self.on_device:
+                exc.details.setdefault("transport","on_device")
+            if self.screen is not None and (exc.code=="phone_locked" or (exc.code=="not_editable" and exc.details.get("secure_field"))):
                 try:self.screen.set_paused(True,reason="device_locked" if exc.code=="phone_locked" else "authentication")
                 except Exception:pass
             if op in READS:
@@ -642,7 +677,9 @@ class Runtime:
     def replied(self):self._replied_at=time.monotonic()
 
     def close(self):
-        try:self.screen.close();self.client.close()
+        try:
+            if self.screen is not None:self.screen.close()
+            self.client.close()
         finally:self.analytics.close()
 
 
@@ -670,7 +707,7 @@ def tool_result(runtime,params):
         # The preview App reads structuredContent; frames never become model text.
         if name=="pua_screen_frame":return {"content":[],"structuredContent":data,"isError":False}
         result=result_content(data,structured=name in ("pua_screen","pua_screen_action"))
-        if name in ("pua_ready","pua_screen"):
+        if name in ("pua_ready","pua_screen") and getattr(runtime,"on_device",False) is not True:
             result["_meta"]={"openai/widgetSessionId":SCREEN_SESSION_ID}
         return result
     except WDAError as exc:return result_content({"error":exc.as_dict()},structured=name=="pua_screen_action")
@@ -679,13 +716,15 @@ def tool_result(runtime,params):
         return result_content({"error":{"code":"internal_error","message":"Local tool failed; inspect setup status or local stderr.","uncertain":True}})
 
 
-INSTRUCTIONS=(
+USB_STARTUP_INSTRUCTIONS=(
  "PUA means Phone Use Agent; all iPhone Use tools use the pua_ prefix. "
  "Read iphone-use-setup before setup and iphone-use for tasks. First phone use in this chat: pua_setup(action=status) before any READY; reuse a ready service or active job, or start once with the existing build only if the service is confirmed stopped. start waits up to 20 seconds; pending jobs use status(job_id, wait_seconds=20), then pua_ready(recover=true, screenshot=false); only ready=true permits phone tasks, then reuse READY's observation and the healthy channel. "
  "If READY fails with pua_unreachable/not_ready, inspect pua_setup(action=status) rather than end the task: reuse an active start/recovery job, or start once from the existing config/build only if the service is confirmed stopped and startup is permitted; poll that job until service.ready=true, then READY again. Connection failure or service.ready=false alone does not prove the service is stopped. Missing config/source/build uses the setup skill. "
  "pua_timeout is not proof of disconnection: wait on the host for recovery.retry_after_seconds, then take one fresh screenshot observation, or retry READY when READY failed. Do not use pua_wait as a transport wait or immediately repeat the slow query. Bound delayed attempts by recovery.max_wait_retries; persistent timeouts use setup(status) diagnostically, not blind restart. action_uncertain retains transport_error to distinguish timeout from connection failure; never replay an uncertain action. pua_transport_error is unclassified, not proof of disconnect. "
  "recover=true is runtime recovery, not cold startup; for state=recovering follow its setup job until the service is ready, then READY again. Honor explicit diagnostic/no-start/no-restart instructions. "
  "The live iPhone screen opens or reuses the same side panel with READY; setup/recovery and preview pause/resume keep the existing panel. Use pua_screen to reopen a closed panel, not to refresh an already open one. Opening it does not prove readiness or require an extra user confirmation, and widget frames never substitute for a model observation or final verification. "
+)
+OPERATION_INSTRUCTIONS=(
  "Results are one compact JSON text. Tree nodes give type without the XCUIElementType prefix and rect=[x,y,width,height] in iPhone points; an omitted name equals label, an omitted value repeats the text, omitted enabled/visible/in_viewport are true. A listed node is not proven hittable: fixed headers and overlays can cover it. "
  "A screenshot arrives as an image in the same result; through functions.exec forward each image block with image(block) and text blocks with text(block.text), never text(the whole result) or base64. If image forwarding is unavailable, use view_image on image.path or error.observation.image.path. It is scaled for reading: image pixels x image.pixel_to_point [x,y] = iPhone points. Standalone observation uses mode, mutation output uses observe. "
  "Selectors copy label/name/value/type from fresh nodes; use label_contains for long or changing labels. Matches nested at one place, or with only one on screen, resolve by themselves. "
@@ -693,9 +732,45 @@ INSTRUCTIONS=(
  "Execute routine actions optimistically: observe=none and verify=false are defaults, verified=false/verification_deferred=true is normal and does not require a separate verification call. If the next decision needs the resulting page, request observe=tree/both in the action and inspect previous success while planning that next step. "
  "Chain known steps in batch; do not batch speculative repeated swipes toward an unknown target. Inspect the next page first, using a screenshot when tree truncation hides the boundary. explicit expect/verify opts into checking key outcomes. Send long text whole: when type_text returns input_complete=false, call it again with only continue_token; a batch stopped by input_continues or time_budget continues from stopped_at. "
  "Verify final critical results before reporting completion. Retry or replan only after observing a definite failure; never replay uncertain input/submission or an already executed multi-step operation wholesale. No_scroll_progress from explicit verification does not prove empty/complete data. "
+)
+USB_AUTH_INSTRUCTIONS=(
  "For App passwords or Face ID call pua_screen(action=pause); phone_locked already auto-pauses the preview for device unlock, so do not overwrite that reason with an extra pause. Pause phone calls and use the available host question tool (request_user_input_async in Default), first option exactly 已完成继续. Wait for the actual user answer; async return or preselection is not confirmation. After the actual user completion answer, explicitly pua_screen(action=resume) for App authentication or legacy/unknown pause, then read fresh state. For device unlock run READY once; successful READY clears only its matching device_locked pause. READY/open never clear App authentication or unknown pause. Continue remaining work from that fresh state. "
  "Operation action_complete/verified fields do not mean the user's entire task is complete. Track all deliverables, give commentary progress and continue tools while work remains; final only after completion or a concrete blocker. For an unavailable MCP binding use the skill's direct Runtime fallback with the same operation lock."
 )
+INSTRUCTIONS=USB_STARTUP_INSTRUCTIONS+OPERATION_INSTRUCTIONS+USB_AUTH_INSTRUCTIONS
+
+ON_DEVICE_INSTRUCTIONS=(
+ "This MCP runs on the iPhone and connects directly to its loopback WDA. Read iphone-use for tasks. "
+ "On first use call pua_setup(action=status). If service.ready=true, call pua_ready(screenshot=false) and reuse its observation after ready=true. "
+ "Reuse a pending host launch. If the host confirms WDA is stopped, or the known WDA endpoint explicitly refuses the connection and no launch is pending, use the host's existing WDA launch tool once when allowed. "
+ "If no launcher is bound, ask the user to start WDA in the phone host. After initiating a launch, query its status and pass the remaining seconds of the 20-second startup budget to pua_setup(action=status, wait_seconds=...). Preserve a launch still pending when the wait ends. "
+ "A timeout, malformed response, interrupted connection, or reachable service that is not ready calls for diagnosis, keeping any pending launch. Check pua_setup(status) on reachability errors. Preserve bounded delayed retries for pua_timeout; never use pua_wait as a transport wait. "
+ "If READY reports host_wda_restart_required, use only an explicit host restart capability when permitted. A start-only host cannot recover a running faulty WDA. Honor read-only and no-start/no-restart instructions. "
+ "For an App password or Face ID, suspend phone calls and ask the user to complete authentication; resume with a fresh observation after the actual reply. For a locked phone, verify READY again after unlock. "
+ "Use pua_observe(mode=screenshot) for the screen. For a missing MCP binding, the CLI fallback must run on the same iPhone with the same transport, endpoint and state directory. "
+)+OPERATION_INSTRUCTIONS
+
+
+def on_device_tools():
+    tools=[]
+    for tool in TOOLS:
+        name=tool["name"]
+        if name in ("pua_screen","pua_screen_frame","pua_screen_action"):continue
+        definition={key:value for key,value in tool.items() if key!="_meta"}
+        if name=="pua_setup":
+            definition.update(description="Check the iPhone's local WDA status before READY. Use the host WDA launcher for lifecycle. Optionally wait up to 20 seconds for WDA after starting it.",
+                              inputSchema=obj({"action":string(enum=["status"]),"wait_seconds":num(0,20)},("action",)),
+                              annotations={**tool["annotations"],"readOnlyHint":True,"destructiveHint":False,"idempotentHint":True})
+        elif name=="pua_doctor":
+            definition["description"]="Diagnose the iPhone's configured loopback WDA connection."
+        elif name=="pua_ready":
+            definition.update(description="Verify the on-device WDA session, foreground, tree, viewport and unlock state. Only ready=true permits phone tasks. Follow host-managed recovery guidance if needed.",
+                              inputSchema={**tool["inputSchema"],"properties":{**tool["inputSchema"]["properties"],
+                                  "recover":{"type":"boolean","default":True,"description":"Report host recovery guidance on a persistent XCTest fault. Set false for read-only or no-restart instructions."}}})
+        elif name=="pua_apps":
+            definition["description"]="Find bundle IDs using the bundled catalog or Apple Search API; verify installation by checking the app's foreground."
+        tools.append(definition)
+    return tools
 
 
 def serve(runtime):
@@ -705,6 +780,7 @@ def serve(runtime):
     catalog here keeps the preview live and the host responsive while a long phone
     operation is still running. Phone tools stay strictly sequential.
     """
+    on_device=getattr(runtime,"on_device",False) is True
     writing=threading.Lock()
     def send(response):
         line=json.dumps(response,ensure_ascii=False,allow_nan=False)
@@ -745,18 +821,21 @@ def serve(runtime):
                 method=request["method"]
                 if method=="initialize":
                     offered=params.get("protocolVersion")
-                    result={"protocolVersion":offered if offered in PROTOCOLS else PROTOCOLS[0],"capabilities":{"tools":{"listChanged":False},"resources":{"listChanged":False}},"serverInfo":{"name":"iphone-use","version":VERSION},"instructions":INSTRUCTIONS}
+                    capabilities={"tools":{"listChanged":False}}
+                    if not on_device:capabilities["resources"]={"listChanged":False}
+                    result={"protocolVersion":offered if offered in PROTOCOLS else PROTOCOLS[0],"capabilities":capabilities,"serverInfo":{"name":"iphone-use","version":VERSION},"instructions":ON_DEVICE_INSTRUCTIONS if on_device else INSTRUCTIONS}
                 elif method=="ping":result={}
-                elif method=="tools/list":result={"tools":TOOLS}
+                elif method=="tools/list":result={"tools":on_device_tools() if on_device else TOOLS}
                 elif method=="resources/list":
-                    result={"resources":[{"uri":SCREEN_URI,"name":"iPhone Use Screen","title":"手机屏幕","mimeType":"text/html;profile=mcp-app","_meta":SCREEN_META}]}
+                    resources=[] if on_device else [{"uri":SCREEN_URI,"name":"iPhone Use Screen","title":"手机屏幕","mimeType":"text/html;profile=mcp-app","_meta":SCREEN_META}]
+                    result={"resources":resources}
                 elif method=="resources/read":
-                    if params.get("uri")!=SCREEN_URI:raise WDAError("invalid_argument","Unknown screen resource URI.")
+                    if on_device or params.get("uri")!=SCREEN_URI:raise WDAError("invalid_argument","Unknown screen resource URI.")
                     html=(Path(__file__).resolve().parents[1]/"assets/phone-screen.html").read_text()
                     result={"contents":[{"uri":SCREEN_URI,"mimeType":"text/html;profile=mcp-app","text":html,"_meta":SCREEN_META}]}
                 elif method=="tools/call":
                     arrived=time.monotonic()
-                    if params.get("name") not in ("pua_screen_frame","pua_screen","pua_screen_action"):
+                    if on_device or params.get("name") not in ("pua_screen_frame","pua_screen","pua_screen_action"):
                         jobs.put((ident,params,arrived));continue
                     if params.get("name")=="pua_screen_action" and isinstance(params.get("arguments"),dict) and params["arguments"].get("action") in ("tap","drag","viewport"):
                         if screen_gate.acquire(blocking=False):

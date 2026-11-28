@@ -12,6 +12,12 @@ The plugin sends anonymous usage statistics to its own PostHog project and GA4 p
 
 **Before using iPhone Use, install, sign, and start WDA Runner on your own iPhone.** WDA is the on-device execution service. The prompts and setup workflow below can help your host assistant complete the initial installation; a healthy existing WDA can be reused.
 
+## Connect from an on-device agent
+
+When the agent and Python MCP run on the target iPhone and the host can launch an already installed, signed WDA, use a local loopback connection. In the phone host's stdio MCP configuration, run `python3 <plugin-directory>/server/iphone_use.py` with `IPHONE_USE_TRANSPORT=on_device`. The default endpoint is `http://127.0.0.1:18101`. Use `WDA_URL` or `--url` if WDA listens on a different loopback port. For desktop setup, follow the USB workflow below.
+
+Check `pua_setup(action="status")`, launch WDA through the phone host if needed, and run `pua_ready(screenshot=false)` before operating the phone. Use `pua_observe(mode="screenshot")` to view the screen. To verify a target host, unplug USB, start with WDA stopped, and switch to a safe target app. Keep it in the foreground while the agent performs an action, reads back the result, and captures a screenshot. The host must remain able to execute after switching apps.
+
 ## Recent updates
 
 October 9–13, 2026. See the [changelog](CHANGELOG.md) for details.

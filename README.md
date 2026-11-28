@@ -12,6 +12,12 @@ iPhone Use 使用 [WebDriverAgent](https://github.com/appium/WebDriverAgent)（W
 
 **使用前，需要先在你自己的 iPhone 上安装、签名并启动 WDA Runner。** WDA 是运行在手机上的执行服务；下面的提示词和 setup 流程可以让所用宿主的助手协助完成首次安装，已有健康的 WDA 可直接复用。
 
+## 手机端 Agent 直连
+
+如果 Agent 和 Python MCP 都运行在要操作的 iPhone 上，并且宿主已有 WDA 启动工具，可以使用本机回环连接。在手机宿主的 stdio MCP 配置中运行 `python3 <插件目录>/server/iphone_use.py`，给该进程设置 `IPHONE_USE_TRANSPORT=on_device`。默认使用 `http://127.0.0.1:18101`，WDA 使用其他本机端口时可设置 `WDA_URL` 或传 `--url`。电脑端的安装与连接流程见下文。
+
+先调用 `pua_setup(action="status")`，由手机宿主按需启动已安装签名的 WDA。服务就绪后调用 `pua_ready(screenshot=false)`，取得 READY 再开始操作。手机端用 `pua_observe(mode="screenshot")` 读取屏幕。首次验证宿主兼容性时，拔掉 USB，从已停止的 WDA 开始，打开一个无副作用的目标 App，并保持目标 App 在前台完成安全操作、读回和截图。完整流程依赖手机宿主在切换 App 后仍可执行。
+
 ## 最近更新
 
 2026-10-09 至 2026-10-13，完整记录见 [更新记录](CHANGELOG.md)。

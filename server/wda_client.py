@@ -15,6 +15,11 @@ SESSION_SETTINGS = {"waitForIdleTimeout": 0, "animationCoolOffTimeout": 0,
                     "shouldUseCompactResponses": False,
                     "elementResponseAttributes": ELEMENT_RESPONSE_ATTRIBUTES}
 
+ON_DEVICE_STATUS_GUIDANCE = (
+    "Inspect pua_setup(action=status) for the iPhone's configured loopback endpoint. "
+    "Follow the phone host's existing WDA launch or recovery status; verify READY before continuing. "
+    "Inspect actual state before retrying any action."
+)
 
 class WDAError(Exception):
     def __init__(self, code, message, uncertain=False, details=None):
@@ -26,11 +31,14 @@ class WDAError(Exception):
 
 
 class WDAClient:
-    def __init__(self, base_url="http://127.0.0.1:18100", timeout=15):
+    def __init__(self, base_url="http://127.0.0.1:18100", timeout=15, *, on_device=False):
         parsed = urlsplit(base_url)
-        if parsed.scheme != "http" or parsed.hostname not in ("127.0.0.1", "localhost", "::1") or parsed.path not in ("", "/") or parsed.username or parsed.query or parsed.fragment:
-            raise ValueError("PUA URL must be a local HTTP endpoint; forward USB to loopback first.")
+        if (parsed.scheme != "http" or parsed.hostname not in ("127.0.0.1", "localhost", "::1")
+                or parsed.path not in ("", "/") or parsed.username is not None or parsed.query
+                or parsed.fragment or parsed.port == 0):
+            raise ValueError("PUA URL must be an HTTP loopback endpoint without credentials or a path.")
         self.host, self.port = parsed.hostname, parsed.port or 80
+        self.on_device = on_device
         self.timeout, self.connection, self.session_id = timeout, None, None
         self._settings_session_id, self._settings_error = None, None
         self._settings_restore = {}
@@ -57,7 +65,7 @@ class WDAClient:
             len(parts) == 3 and parts[0] == "element" and parts[2] in ("element", "elements"))
 
     @staticmethod
-    def transport_error(exc, readonly):
+    def transport_error(exc, readonly, *, on_device=False):
         if isinstance(exc, (socket.timeout, TimeoutError)) or isinstance(exc, OSError) and exc.errno == errno.ETIMEDOUT:
             kind = "pua_timeout"
             message = "PUA request timed out; this does not prove the phone or service disconnected."
@@ -72,6 +80,9 @@ class WDAClient:
             recovery = {"next_tool": "pua_setup", "next_arguments": {"action": "status"},
                         "replay_action": False,
                         "next_step": "Inspect service and jobs; reuse an active start/recovery job, or start once from the existing configuration/build only if the service is confirmed stopped and startup is allowed. Verify READY before continuing, then inspect actual state without replaying the failed action."}
+            if on_device:
+                message = "PUA HTTP connection to the iPhone's loopback endpoint was refused or interrupted."
+                recovery["next_step"] = ON_DEVICE_STATUS_GUIDANCE
         else:
             kind = "pua_transport_error"
             message = "PUA HTTP transport failed without a confirmed timeout or disconnect."
@@ -159,7 +170,7 @@ class WDAClient:
             if isinstance(value, dict) and value.get("error"):
                 code = value["error"]
                 raise WDAError(code, value.get("message", code)[:1500])
-            if status >= 400:
+            if status >= 400 or (self.on_device and not 200 <= status < 300):
                 raise WDAError("http_error", f"PUA returned HTTP {status}.", uncertain=not readonly)
             return result
         except WDAError as exc:
@@ -169,7 +180,7 @@ class WDAClient:
             raise
         except (OSError, socket.timeout, http.client.HTTPException) as exc:
             self.close()
-            error = self.transport_error(exc, readonly)
+            error = self.transport_error(exc, readonly, on_device=self.on_device)
             code = error.code
             raise error from exc
         finally:

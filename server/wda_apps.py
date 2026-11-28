@@ -116,13 +116,14 @@ def parse_apple(document, country, source_url, verified_at=None):
 
 
 class AppCatalog:
-    def __init__(self, state_dir: Path, setup_manager):
+    def __init__(self, state_dir: Path, setup_manager, *, on_device=False):
         self.state_dir = Path(state_dir).expanduser().resolve()
         if any((ancestor / ".git").exists() for ancestor in (self.state_dir, *self.state_dir.parents)):
             raise ValueError("App inventory/cache state must stay outside Git checkouts.")
         self.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.state_dir.chmod(0o700)
         self.setup_manager = setup_manager
+        self.on_device = on_device
 
     @staticmethod
     def _installed_apps(document):
@@ -163,6 +164,8 @@ class AppCatalog:
         return rows
 
     def _installed(self):
+        if self.on_device:
+            return [], False, "On-device app lookup supports the bundled catalog or Apple Search API. Verify installation by activating the app and checking the foreground."
         config = self.setup_manager.config
         udid = config.get("udid") if isinstance(config, dict) else None
         if not isinstance(udid, str) or not re.fullmatch(r"[A-Za-z0-9-]{8,64}", udid):
@@ -250,7 +253,7 @@ class AppCatalog:
         catalog = self._catalog()
         warnings, searched, candidates = [], [], []
         installed, installation_checked = [], False
-        if source in {"auto", "installed"}:
+        if source == "installed" or (source == "auto" and not self.on_device):
             installed, installation_checked, error = self._installed()
             searched.append("installed")
             if error:

@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime as dt
+import errno
 import fcntl
 import hashlib
 import json
@@ -27,12 +28,14 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from wda_client import WDAClient, WDAError
 
 WDA_COMMIT = "d17782422d55ff1e5e0ceb74eb1fd509cc0c35b6"
 WDA_VERSION = "16.14.0"
 WDA_REPOSITORY = "https://github.com/appium/WebDriverAgent.git"
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_STATE = Path.home() / ".local/share/iphone-use"
+ON_DEVICE_URL = "http://127.0.0.1:18101"
 
 
 def state_directory(explicit=None):
@@ -45,6 +48,17 @@ def state_directory(explicit=None):
     if not current.exists() and (previous / "config.json").is_file():
         return previous
     return current
+
+
+def private_state_directory(explicit=None):
+    root = state_directory(explicit).resolve()
+    if root == PLUGIN_ROOT or PLUGIN_ROOT in root.parents:
+        raise ValueError("Runtime state must be outside the plugin checkout.")
+    if any((ancestor / ".git").exists() for ancestor in (root, *root.parents)):
+        raise ValueError("Runtime state must be outside all Git checkouts, so credentials, device configuration and logs cannot enter a repository.")
+    return root
+
+
 ACTIVE_STATES = {"queued", "running"}
 RECOVERY_COOLDOWN_SECONDS = 120
 PID_PUBLICATION_GRACE_SECONDS = 5
@@ -134,13 +148,58 @@ def _diagnose(text):
     return [hint for needles, hint in cases if any(needle in text for needle in needles)]
 
 
+class OnDeviceSetup:
+    """Probe the local WDA while its lifecycle stays with the iPhone host."""
+
+    def __init__(self, base_url):
+        self.base_url = base_url
+
+    def setup(self, action, *, wait_seconds=0, job_id=None, **args):
+        if action != "status" or job_id is not None or args:
+            raise WDAError("host_managed_wda", "On-device setup supports status and its optional wait_seconds. Use the phone host's WDA tools for lifecycle and job status.", details={"transport": "on_device"})
+        if not 0 <= wait_seconds <= 20:
+            raise ValueError("On-device status wait_seconds must be between 0 and 20.")
+        client = WDAClient(self.base_url, on_device=True)
+        deadline = time.monotonic() + wait_seconds
+        try:
+            service = self._probe(client, min(1.5, wait_seconds) if wait_seconds else 1.5)
+            while service["state"] in {"connection_refused", "not_ready"}:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(0.5, remaining))
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                service = self._probe(client, min(1.5, remaining))
+        finally:
+            client.close()
+        return {"ok": True, "transport": "on_device", "endpoint": self.base_url, "service": service}
+
+    @staticmethod
+    def _probe(client, timeout):
+        try:
+            value = client.request("GET", "/status", timeout=timeout).get("value")
+        except WDAError as error:
+            if error.code == "pua_timeout":
+                state = "timeout"
+            elif error.code == "pua_unreachable" and getattr(error.__cause__, "errno", None) == errno.ECONNREFUSED:
+                state = "connection_refused"
+            elif error.code in {"pua_unreachable", "pua_transport_error"}:
+                state = "transport_error"
+            else:
+                return {"reachable": True, "ready": False, "state": "invalid_response", "error": str(error)}
+            return {"reachable": False, "ready": False, "state": state, "error": str(error)}
+        if not isinstance(value, dict) or not isinstance(value.get("ready"), bool):
+            return {"reachable": True, "ready": False, "state": "invalid_response",
+                    "error": "WDA /status must return a boolean value.ready."}
+        ready = value["ready"]
+        return {"reachable": True, "ready": ready, "state": "ready" if ready else "not_ready"}
+
+
 class SetupManager:
     def __init__(self, state_dir: Path = None, base_url="http://127.0.0.1:18100"):
-        self.state_dir = state_directory(state_dir).resolve()
-        if self.state_dir == PLUGIN_ROOT or PLUGIN_ROOT in self.state_dir.parents:
-            raise ValueError("Runtime state must be outside the plugin checkout.")
-        if any((ancestor / ".git").exists() for ancestor in (self.state_dir, *self.state_dir.parents)):
-            raise ValueError("Runtime state must be outside all Git checkouts, so credentials, device configuration and logs cannot enter a repository.")
+        self.state_dir = private_state_directory(state_dir)
         parsed = urllib.parse.urlsplit(base_url)
         if parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "localhost", "::1"} or parsed.username or parsed.password or parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
             raise ValueError("WDA setup requires an HTTP loopback base URL without credentials or a path.")

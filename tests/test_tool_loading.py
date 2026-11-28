@@ -90,7 +90,7 @@ class ToolLoadingTests(unittest.TestCase):
         public_names = set(self.catalog)
         for document in (ROOT / "skills").rglob("*.md"):
             body = document.read_text()
-            self.assertNotRegex(body, r"(?i)\bwda\b|wda_")
+            self.assertNotRegex(body, r"\bwda_[a-z0-9_]+\b")  # WDA may name the backend; tool names are pua_*.
             for reference in re.findall(r"pua_[a-z_]+", body):
                 self.assertTrue(reference in public_names or reference in {
                     "pua_unreachable", "pua_timeout", "pua_transport_error", "pua_foreground_unavailable", "pua_recovery_required"

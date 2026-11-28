@@ -4,6 +4,8 @@
 
 普通版提供 18 个模型工具；先查看本回合实际可调用的工具绑定（支持时用 ALL_TOOLS 或工具搜索），不能只从 tools/list、文档或先前聊天推断已经绑定。0.1.6 的 install.sh 同时注册同名标准 MCP，避免 Codex 插件共享说明预算隐藏工具，并保留完整 batch schema。新版安装后重新连接聊天；实际仍缺少所需工具时才用下面的代码入口继续，不默认把已封装操作都改成 CLI。
 
+手机端直连的启动、断线和恢复按 [本机 WDA 流程](startup.md#手机端直连)。具体诊断以 `pua_setup(action="status")` 的 `service.state` 为准。下文涉及构建、USB、setup 工作和桌面侧边栏的步骤供电脑端使用。
+
 ## 先区分错误
 
 - schema / 参数错误：按 argument_path、unknown_fields、allowed_fields 修正一次调用。action_executed=false 表示动作未发出，MCP 绑定仍不可用时可用代码入口；不要自动忽略未知参数。
@@ -48,7 +50,7 @@ python3 <PLUGIN_ROOT>/scripts/phone.py pua_press_button '{"name":"home","observe
 
 脚本使用默认 `~/.local/share/iphone-use` 的共享会话与操作锁，返回结构化结果。下一步需要未知页面信息时在本次动作显式选择 observe；需要关键验收时显式 verify=true。命令输出只有 JSON：截图位于 `image.path`（已缩放的 JPEG，同名 `.png` 是原始截图），需要查看时用可用的图片工具打开，像素乘以 `image.pixel_to_point` 得到 iPhone 点。
 
-只有原通道确实使用非默认目录 / URL 才传匹配的 --state-dir / --url；不得为避开 busy 换目录或并行控制同一手机。
+手机端直连时在同一台 iPhone 上运行脚本，并注入 `IPHONE_USE_TRANSPORT=on_device`。只有原通道确实使用非默认目录 / URL 才传匹配的 --state-dir / --url；不得为避开 busy 换目录或并行控制同一手机。
 
 ## 写最小调用代码
 
